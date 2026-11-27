@@ -2289,6 +2289,32 @@ class WIKIIndT_100_extra_s2_Temporal(_WIKIIndTBase):
     name = "WIKIIndT_100_extra_s2"
 
 
+# WIKI inter seed-1/2 variants.
+class WIKIIndT_25_inter_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_25_inter_s1"
+
+class WIKIIndT_50_inter_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_50_inter_s1"
+
+class WIKIIndT_75_inter_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_75_inter_s1"
+
+class WIKIIndT_100_inter_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_100_inter_s1"
+
+class WIKIIndT_25_inter_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_25_inter_s2"
+
+class WIKIIndT_50_inter_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_50_inter_s2"
+
+class WIKIIndT_75_inter_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_75_inter_s2"
+
+class WIKIIndT_100_inter_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_100_inter_s2"
+
+
 class ICEWS14IndT100Temporal(InductiveTemporalDatasetINGRAM):
     """Fully-inductive ICEWS14 split (V/R/T disjoint), temporal version."""
     name = "ICEWS14IndT_100"
