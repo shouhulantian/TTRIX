@@ -873,6 +873,224 @@ class TemporalICEWS18(_TemporalForecastDataset):
         return int(date_str)
 
 
+# ---------------------------------------------------------------------------
+# TransFIR (Zhao et al., ICLR 2026) protocol datasets.
+#
+# Raw files copied from https://github.com/zhaodazhuang2333/TransFIR/tree/main/data
+# into TTRIX/datasets/<ds>_transfir/raw/. Each row is
+# "s_id<TAB>r_id<TAB>o_id<TAB>timestamp" (all integers); stat.txt holds
+# "num_entities<TAB>num_relations<TAB>0".
+#
+# process() reproduces the paper's headline evaluation protocol:
+#   1) Concatenate upstream {train,valid,test}.txt.
+#   2) Re-split 5:2:3 chronologically by sorted unique timestamps
+#      (mirrors TransFIR/data_process.py:20-34 byte-for-byte).
+#   3) Test message graph = train + valid (RE-GCN feedgt=True / single-step
+#      extrapolation, matching the history pattern of TransFIR/main.py).
+#   4) Filter test target edges to emerging-entity quadruples (paper's
+#      Table 1 setting, mirrors TransFIR/utils.py:167 get_emerging_index):
+#      a quad at time t is emerging iff its head or tail is unseen in the
+#      running set (E_train ∪ E_valid ∪ E_test_<t).
+# ---------------------------------------------------------------------------
+
+
+class _TransFIRBase(TemporalTransductiveDataset):
+    """Base for TransFIR-protocol TKG datasets. Subclasses set ``name``."""
+
+    store_timestamps = True  # parity flag; not consumed by our process()
+
+    @property
+    def raw_dir(self):
+        return os.path.join(self.root, self.name, "raw")
+
+    @property
+    def processed_dir(self):
+        return os.path.join(self.root, self.name, "processed")
+
+    @property
+    def raw_file_names(self):
+        return ["train.txt", "valid.txt", "test.txt", "stat.txt"]
+
+    @staticmethod
+    def _read_int_quads(path):
+        quads = []
+        with open(path, "r") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) < 4:
+                    continue
+                quads.append([int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])])
+        return torch.tensor(quads, dtype=torch.long)
+
+    @staticmethod
+    def _emerging_mask(quads, initial_known_ents):
+        """Per-timestep first-appearance filter, mirrors
+        TransFIR/utils.py:167 get_emerging_index. ``initial_known_ents``
+        is the set of entities considered 'already seen' at the start
+        of the iteration. For valid: pass train entities. For test:
+        pass train ∪ valid entities (matches TransFIR main.py:382/427)."""
+        n = quads.shape[0]
+        if n == 0:
+            return torch.zeros(0, dtype=torch.bool)
+        known = set(initial_known_ents)
+        ts = quads[:, 3]
+        order = torch.argsort(ts, stable=True)
+        ts_sorted = ts[order]
+        unique_ts, counts = torch.unique_consecutive(ts_sorted, return_counts=True)
+        mask = torch.zeros(n, dtype=torch.bool)
+        cursor = 0
+        for _, c in zip(unique_ts.tolist(), counts.tolist()):
+            batch_indices = order[cursor:cursor + c].tolist()
+            step_entities = set()
+            for qi in batch_indices:
+                h = int(quads[qi, 0].item())
+                t = int(quads[qi, 2].item())
+                if h not in known or t not in known:
+                    mask[qi] = True
+                step_entities.add(h)
+                step_entities.add(t)
+            known.update(step_entities)
+            cursor += c
+        return mask
+
+    def process(self):
+        train_orig = self._read_int_quads(self.raw_paths[0])
+        valid_orig = self._read_int_quads(self.raw_paths[1])
+        test_orig = self._read_int_quads(self.raw_paths[2])
+        all_quads = torch.cat([train_orig, valid_orig, test_orig], dim=0)
+
+        # 5:2:3 chronological re-split (TransFIR/data_process.py:20-34).
+        times_sorted, _ = torch.sort(torch.unique(all_quads[:, 3]))
+        n_ts = times_sorted.numel()
+        train_ts_cutoff = times_sorted[int(n_ts * 0.5)].item()
+        valid_ts_cutoff = times_sorted[int(n_ts * 0.7)].item()
+
+        ts_col = all_quads[:, 3]
+        train_q = all_quads[ts_col <= train_ts_cutoff]
+        valid_q = all_quads[(ts_col > train_ts_cutoff) & (ts_col <= valid_ts_cutoff)]
+        test_q = all_quads[ts_col > valid_ts_cutoff]
+
+        # num_node / num_relations from stat.txt.
+        with open(self.raw_paths[3], "r") as f:
+            stat_parts = f.read().strip().split("\t")
+        num_node = int(stat_parts[0])
+        num_relations = int(stat_parts[1])
+
+        # Filter valid AND test target edges to emerging-entity quadruples
+        # (paper's Table 1 protocol; mirrors TransFIR main.py:382/427).
+        # Initial known set: valid uses train ents only; test uses train ∪ valid.
+        # NOTE: message graphs use the FULL (unfiltered) valid edges as
+        # context — only the *target* edges are filtered for ranking.
+        train_ents = set(train_q[:, 0].tolist()) | set(train_q[:, 2].tolist())
+        valid_ents_full = set(valid_q[:, 0].tolist()) | set(valid_q[:, 2].tolist())
+        valid_q_target = valid_q[self._emerging_mask(valid_q, train_ents)]
+        test_q_target = test_q[self._emerging_mask(test_q, train_ents | valid_ents_full)]
+
+        def split_quads(q):
+            return q[:, [0, 2]].t().contiguous(), q[:, 1], q[:, 3]
+
+        # Message-graph edges (unfiltered)
+        train_e, train_t, train_ti = split_quads(train_q)
+        valid_e_full, valid_t_full, valid_ti_full = split_quads(valid_q)
+        # Target edges (emerging-filtered for valid and test)
+        valid_e, valid_t, valid_ti = split_quads(valid_q_target)
+        test_e, test_t, test_ti = split_quads(test_q_target)
+
+        train_edges_bi = torch.cat([train_e, train_e.flip(0)], dim=1)
+        train_etypes_bi = torch.cat([train_t, train_t + num_relations])
+        train_times_bi = torch.cat([train_ti, train_ti])
+
+        # Test message graph = train + FULL valid (single-step extrapolation,
+        # not emerging-filtered — the model needs the full history context).
+        trainval_e_fwd = torch.cat([train_e, valid_e_full], dim=1)
+        trainval_t_fwd = torch.cat([train_t, valid_t_full])
+        trainval_ti_fwd = torch.cat([train_ti, valid_ti_full])
+        trainval_e_bi = torch.cat([trainval_e_fwd, trainval_e_fwd.flip(0)], dim=1)
+        trainval_t_bi = torch.cat([trainval_t_fwd, trainval_t_fwd + num_relations])
+        trainval_ti_bi = torch.cat([trainval_ti_fwd, trainval_ti_fwd])
+
+        # Optional pre-computed BERT entity embedding (per-node feature),
+        # used by EntityNet when bert_init=True. The dataset class only
+        # loads it; the model decides whether to use it.
+        bert_emb = self._load_bert_emb_if_present(num_node)
+
+        train_data = Data(
+            edge_index=train_edges_bi, edge_type=train_etypes_bi, num_nodes=num_node,
+            target_edge_index=train_e, target_edge_type=train_t,
+            num_relations=num_relations * 2,
+            edge_time=train_times_bi, target_edge_time=train_ti,
+            bert_emb=bert_emb,
+        )
+        valid_data = Data(
+            edge_index=train_edges_bi, edge_type=train_etypes_bi, num_nodes=num_node,
+            target_edge_index=valid_e, target_edge_type=valid_t,
+            num_relations=num_relations * 2,
+            edge_time=train_times_bi, target_edge_time=valid_ti,
+            bert_emb=bert_emb,
+        )
+        test_data = Data(
+            edge_index=trainval_e_bi, edge_type=trainval_t_bi, num_nodes=num_node,
+            target_edge_index=test_e, target_edge_type=test_t,
+            num_relations=num_relations * 2,
+            edge_time=trainval_ti_bi, target_edge_time=test_ti,
+            bert_emb=bert_emb,
+        )
+
+        if self.pre_transform is not None:
+            train_data = self.pre_transform(train_data)
+            valid_data = self.pre_transform(valid_data)
+            test_data = self.pre_transform(test_data)
+
+        torch.save(self.collate([train_data, valid_data, test_data]), self.processed_paths[0])
+
+    def _load_bert_emb_if_present(self, num_node):
+        """Looks for raw/bert_emb_<D>.pt and returns the tensor if found,
+        else None. The model controls whether it's used via the
+        ``bert_init`` flag; the dataset just attaches it so the same
+        processed cache works with bert_init=True or False.
+
+        We load .pt instead of .npy because ultra_env has a numpy 2.x ABI
+        conflict that breaks ``torch.from_numpy``.
+        """
+        import glob
+        candidates = sorted(glob.glob(os.path.join(self.raw_dir, "bert_emb_*.pt")))
+        if not candidates:
+            return None
+        # Prefer the smallest projected dim that exists (typically 64,
+        # matching TRIX's input_dim).
+        path = candidates[0]
+        emb = torch.load(path, map_location="cpu", weights_only=False).float()
+        if emb.shape[0] != num_node:
+            raise RuntimeError(
+                f"bert_emb at {path} has {emb.shape[0]} rows; expected {num_node}"
+            )
+        return emb
+
+
+class ICEWS14_transfir(_TransFIRBase):
+    """TransFIR ICEWS14, paper protocol (5:2:3 + emerging-only test).
+    7,128 entities / 230 relations / 365 daily timestamps / 90,730 quads."""
+    name = "icews14_transfir"
+
+
+class ICEWS18_transfir(_TransFIRBase):
+    """TransFIR ICEWS18, paper protocol (5:2:3 + emerging-only test).
+    23,033 entities / 256 relations / 304 timestamps / 468,558 quads."""
+    name = "icews18_transfir"
+
+
+class ICEWS0515_transfir(_TransFIRBase):
+    """TransFIR ICEWS05-15, paper protocol (5:2:3 + emerging-only test).
+    10,488 entities / 251 relations / 4,017 timestamps / 461,329 quads."""
+    name = "icews0515_transfir"
+
+
+class GDELT_transfir(_TransFIRBase):
+    """TransFIR GDELT, paper protocol (5:2:3 + emerging-only test).
+    7,691 entities / 240 relations / 2,751 timestamps / 2,278,405 quads."""
+    name = "gdelt_transfir"
+
+
 class InductiveDataset(InMemoryDataset):
 
     delimiter = None
@@ -1968,6 +2186,42 @@ class GDELTIndT_100_extra_Temporal(InductiveTemporalDatasetINGRAM):
     name = "GDELTIndT_100_extra"
 
 
+# Dedup-source variants: identical generation recipe, but the source GDELT
+# was deduplicated first (within-file + cross-split (s,r,o,t) uniqueness)
+# so msg∩test is 0% on inter and intra-test redundancy is 0% on extra.
+# See alan_fitter/scripts/dedup_source_gdelt.py and generate_gdeltdedup_sweep.sh.
+class GDELTdedupIndT_25_inter_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_25_inter"
+
+
+class GDELTdedupIndT_50_inter_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_50_inter"
+
+
+class GDELTdedupIndT_75_inter_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_75_inter"
+
+
+class GDELTdedupIndT_100_inter_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_100_inter"
+
+
+class GDELTdedupIndT_25_extra_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_25_extra"
+
+
+class GDELTdedupIndT_50_extra_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_50_extra"
+
+
+class GDELTdedupIndT_75_extra_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_75_extra"
+
+
+class GDELTdedupIndT_100_extra_Temporal(InductiveTemporalDatasetINGRAM):
+    name = "GDELTdedupIndT_100_extra"
+
+
 class _WIKIIndTBase(InductiveTemporalDatasetINGRAM):
     """WIKI uses zero-padded year-index strings ('001', '232') as timestamps,
     not ISO dates. Override the date parser to int() instead of strptime."""
@@ -2007,6 +2261,32 @@ class WIKIIndT_75_extra_Temporal(_WIKIIndTBase):
 
 class WIKIIndT_100_extra_Temporal(_WIKIIndTBase):
     name = "WIKIIndT_100_extra"
+
+
+# Split-seed robustness variants (seed 1, seed 2) — same WIKI recipe, new seeds.
+class WIKIIndT_25_extra_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_25_extra_s1"
+
+class WIKIIndT_50_extra_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_50_extra_s1"
+
+class WIKIIndT_75_extra_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_75_extra_s1"
+
+class WIKIIndT_100_extra_s1_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_100_extra_s1"
+
+class WIKIIndT_25_extra_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_25_extra_s2"
+
+class WIKIIndT_50_extra_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_50_extra_s2"
+
+class WIKIIndT_75_extra_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_75_extra_s2"
+
+class WIKIIndT_100_extra_s2_Temporal(_WIKIIndTBase):
+    name = "WIKIIndT_100_extra_s2"
 
 
 class ICEWS14IndT100Temporal(InductiveTemporalDatasetINGRAM):
@@ -2065,6 +2345,10 @@ class JointTemporalDataset(InMemoryDataset):
         "ICEWS14":   "TemporalICEWS14",
         "ICEWS0515": "TemporalICEWS0515",
         "GDELT":     "TemporalGDELT",
+        # YAGO uses integer-year strings ("000".."188") rather than ISO
+        # dates — the shared-date-vocab path below now delegates parsing
+        # to each source's own _parse_date so mixed formats work.
+        "YAGO":      "TemporalYAGO",
     }
 
     def __init__(self, root, graphs, transform=None, pre_transform=build_relation_graph, **kwargs):
@@ -2096,8 +2380,27 @@ class JointTemporalDataset(InMemoryDataset):
 
     @staticmethod
     def _parse_date(date_str):
-        from datetime import datetime
-        return int(datetime.strptime(date_str, "%Y-%m-%d").toordinal())
+        """Return an integer day-ordinal for a raw timestamp string.
+
+        Handles two formats found across the sources:
+          - ISO date "YYYY-MM-DD" (ICEWS14, ICEWS0515, ICEWS18) →
+            datetime.toordinal() (proleptic Gregorian day count).
+          - Zero-padded integer year "NNN" (YAGO) → treated as YAGO
+            year N mapped to CE year (1830 + N). The 1830 base is
+            TeRo's YAGO split convention (year 0 = 1830, year 188 =
+            2018) — this puts YAGO's yearly slots on the SAME day-
+            ordinal axis as ICEWS, so one shared time vocab spans
+            all sources densely (num_time ≈ few × 10^4 rather than
+            7 × 10^5 with unshifted integer years).
+        """
+        try:
+            year = int(date_str)
+            # Anchor YAGO year 0 at CE 1830-01-01.
+            from datetime import date
+            return int(date(1830 + year, 1, 1).toordinal())
+        except (ValueError, TypeError):
+            from datetime import datetime
+            return int(datetime.strptime(date_str, "%Y-%m-%d").toordinal())
 
     @classmethod
     def _collect_dates(cls, raw_path):
@@ -2122,7 +2425,10 @@ class JointTemporalDataset(InMemoryDataset):
             ds_cls = getattr(this_module, cls_name)
             sources.append(ds_cls(root=self.root))
 
-        # Phase 1: build shared time vocab (day-ordinal offsets)
+        # Phase 1: build ONE shared time vocab across all sources. The
+        # _parse_date class method converts both ISO dates (ICEWS) and
+        # zero-padded integer years (YAGO, anchored at CE 1830) to day
+        # ordinals, so a single min_ord / max_ord covers everything.
         all_dates = set()
         for src in sources:
             for raw_name in src.raw_file_names:
